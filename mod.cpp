@@ -2,10 +2,10 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <link.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <math.h>
 #include <string.h>
-#include "dobby.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "FAMod", __VA_ARGS__)
 
@@ -22,8 +22,6 @@ typedef void* (*il2cpp_class_get_field_from_name_t)(void*, const char*);
 typedef void (*il2cpp_field_static_get_value_t)(void*, void*);
 typedef void* (*il2cpp_resolve_icall_t)(const char*);
 typedef void* (*il2cpp_thread_attach_t)(void*);
-typedef void (*get_pos_t)(void*, Vector3*);
-typedef void (*SetLookRotation_t)(void*, Quaternion, bool);
 
 static il2cpp_domain_get_t il2cpp_domain_get = nullptr;
 static il2cpp_domain_get_assemblies_t il2cpp_domain_get_assemblies = nullptr;
@@ -33,14 +31,15 @@ static il2cpp_class_get_field_from_name_t il2cpp_class_get_field_from_name = nul
 static il2cpp_field_static_get_value_t il2cpp_field_static_get_value = nullptr;
 static il2cpp_resolve_icall_t il2cpp_resolve_icall = nullptr;
 static il2cpp_thread_attach_t il2cpp_thread_attach = nullptr;
+
+typedef void (*get_pos_t)(void*, Vector3*);
 static get_pos_t get_pos = nullptr;
-static SetLookRotation_t g_setlookrotation = nullptr;
 
 static void* g_field_instances = nullptr;
 static void* g_field_lp_instance = nullptr;
 
-static void* (*orig_LateUpdate)(void*) = nullptr;
-static void* (*orig_FPL_Update)(void*) = nullptr;
+typedef void (*SetLookRotation_t)(void*, Quaternion, bool);
+static SetLookRotation_t g_setlookrotation = nullptr;
 
 static int phdr_cb(struct dl_phdr_info* info, size_t, void*) {
     if (strstr(info->dlpi_name, "libil2cpp.so")) {
@@ -166,12 +165,7 @@ static void resolve_il2cpp() {
     }
 }
 
-static bool g_ready = false;
-
 static void resolve_fields() {
-    if (g_ready || !il2cpp_domain_get) return;
-    if (il2cpp_thread_attach) il2cpp_thread_attach(il2cpp_domain_get());
-
     void* pcc = get_class("PlayerCollisionCapsule");
     if (pcc) g_field_instances = il2cpp_class_get_field_from_name(pcc, "instances");
 
@@ -179,87 +173,100 @@ static void resolve_fields() {
     if (lp) g_field_lp_instance = il2cpp_class_get_field_from_name(lp, "Instance");
 
     g_setlookrotation = (SetLookRotation_t)(g_base + 0x1267E64);
-    g_ready = true;
-    LOG("fields ready inst=%p lp=%p", g_field_instances, g_field_lp_instance);
+
+    LOG("fields: inst=%p lp=%p slr=%p", g_field_instances, g_field_lp_instance, (void*)g_setlookrotation);
 }
 
-static void* my_LateUpdate(void* thisPtr) {
-    void* ret = orig_LateUpdate ? orig_LateUpdate(thisPtr) : nullptr;
-    if (thisPtr) *(uint8_t*)((char*)thisPtr + 0x38) = 1;
-    return ret;
-}
+static void* worker(void*) {
+    if (il2cpp_thread_attach && il2cpp_domain_get) {
+        il2cpp_thread_attach(il2cpp_domain_get());
+    }
 
-static void* my_FPL_Update(void* thisPtr) {
-    void* ret = orig_FPL_Update ? orig_FPL_Update(thisPtr) : nullptr;
-    if (!g_ready) resolve_fields();
-    if (!g_field_instances || !g_field_lp_instance) return ret;
+    for (int i = 0; i < 100 && !il2cpp_domain_get; i++) usleep(200000);
 
-    void* list = get_static_ptr(g_field_instances);
-    void* lp = get_static_ptr(g_field_lp_instance);
-    if (!list || !lp) return ret;
+    resolve_fields();
 
-    void* items = rptr(list, 0x8);
-    int size = rint(list, 0xC);
-    if (!items || size <= 0 || size > 64) return ret;
+    while (true) {
+        usleep(50000);
 
-    void* local_player = rptr(lp, 0x2C);
-    void* cam_trans = rptr(thisPtr, 0x2C);
-    if (!local_player || !cam_trans) return ret;
+        if (!g_field_instances || !g_field_lp_instance) continue;
 
-    Vector3 cam_pos = tpos(cam_trans);
+        void* list = get_static_ptr(g_field_instances);
+        if (!list) continue;
 
-    void* best_target = nullptr;
-    Vector3 best_pos{0, 0, 0};
-    float best_d2 = 1e9f;
+        void* items = rptr(list, 0x8);
+        int size = rint(list, 0xC);
+        if (!items || size <= 0 || size > 64) continue;
 
-    for (int i = 0; i < size; i++) {
-        void* pcc = rptr(items, 0x10 + i * 4);
-        if (!pcc) continue;
+        void* lp = get_static_ptr(g_field_lp_instance);
+        if (!lp) continue;
 
-        void* player = rptr(pcc, 0x10);
-        if (!player) continue;
+        void* local_player = rptr(lp, 0x2C);
+        void* fps_look = rptr(lp, 0x10);
+        if (!local_player || !fps_look) continue;
 
-        if (rbool(player, 0x180)) continue; // isMine
-        if (rfloat(player, 0x2A4) <= 0.1f) continue; // _health
+        int local_team = rint(local_player, 0x2B8);
+        void* cam_trans = rptr(fps_look, 0x2C);
+        if (!cam_trans) continue;
 
-        void* nt = rptr(player, 0xAC); // nameTag
-        if (nt) {
-            wbool(nt, 0x38, true); // wallhack: visible = true
-            void* target = rptr(nt, 0x10);
-            if (target) {
-                Vector3 tp = tpos(target);
-                float dx = tp.x - cam_pos.x;
-                float dy = tp.y - cam_pos.y;
-                float dz = tp.z - cam_pos.z;
-                float d2 = dx*dx + dy*dy + dz*dz;
-                if (d2 < best_d2) {
-                    best_d2 = d2;
-                    best_target = target;
-                    best_pos = tp;
+        Vector3 cam_pos = tpos(cam_trans);
+
+        void* best_target = nullptr;
+        Vector3 best_pos{0, 0, 0};
+        float best_d2 = 1e9f;
+
+        for (int i = 0; i < size; i++) {
+            void* pcc = rptr(items, 0x10 + i * 4);
+            if (!pcc) continue;
+
+            void* player = rptr(pcc, 0x10);
+            if (!player) continue;
+
+            if (rbool(player, 0x180)) continue;
+            if (rint(player, 0x2B8) == local_team) continue;
+            if (rfloat(player, 0x2A4) <= 0.1f) continue;
+
+            void* nt = rptr(player, 0xAC);
+            if (nt) {
+                wbool(nt, 0x38, true);
+
+                void* target = rptr(nt, 0x10);
+                if (target) {
+                    Vector3 tp = tpos(target);
+                    float dx = tp.x - cam_pos.x;
+                    float dy = tp.y - cam_pos.y;
+                    float dz = tp.z - cam_pos.z;
+                    float d2 = dx*dx + dy*dy + dz*dz;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_target = target;
+                        best_pos = tp;
+                    }
                 }
             }
         }
-    }
 
-    if (best_target && g_setlookrotation) {
-        Vector3 dir = { best_pos.x - cam_pos.x, best_pos.y - cam_pos.y, best_pos.z - cam_pos.z };
-        float len = sqrtf(dir.x*dir.x + dir.y*dir.y + dir.z*dir.z);
-        if (len > 0.01f) {
-            dir.x /= len; dir.y /= len; dir.z /= len;
-            Quaternion tq = LookRotation(dir, {0, 1, 0});
-            Quaternion cq = *(Quaternion*)((char*)thisPtr + 0x4C);
-            Quaternion fq = Slerp(cq, tq, 0.2f);
-            g_setlookrotation(thisPtr, fq, false);
+        if (best_target && g_setlookrotation) {
+            Vector3 dir = { best_pos.x - cam_pos.x, best_pos.y - cam_pos.y, best_pos.z - cam_pos.z };
+            float len = sqrtf(dir.x*dir.x + dir.y*dir.y + dir.z*dir.z);
+            if (len > 0.01f) {
+                dir.x /= len; dir.y /= len; dir.z /= len;
+                Quaternion tq = LookRotation(dir, {0, 1, 0});
+                Quaternion cq = *(Quaternion*)((char*)fps_look + 0x4C);
+                Quaternion fq = Slerp(cq, tq, 0.2f);
+                g_setlookrotation(fps_look, fq, false);
+            }
         }
     }
-    return ret;
+    return nullptr;
 }
 
 __attribute__((constructor)) void mod_init() {
     LOG("mod_init");
     if (!wait_base()) { LOG("no libil2cpp"); return; }
+    LOG("base %p", (void*)g_base);
     resolve_il2cpp();
-    DobbyHook((void*)(g_base + 0x12B3600), (dobby_dummy_func_t)my_LateUpdate, (void**)&orig_LateUpdate);
-DobbyHook((void*)(g_base + 0x126AEE4), (dobby_dummy_func_t)my_FPL_Update, (void**)&orig_FPL_Update);
-    LOG("hooks installed");
+
+    pthread_t th;
+    pthread_create(&th, nullptr, worker, nullptr);
 }
