@@ -10,12 +10,36 @@ jobs:
         with:
           ndk-version: r25c
           add-to-path: false
-      - name: Compile
+      - name: Install patchelf
+        run: sudo apt-get update && sudo apt-get install -y patchelf
+      - name: Patch libmain.so
+        run: |
+          if [ -f libmain.so ]; then
+            cp libmain.so libmain_patched.so
+            patchelf --add-needed libmod.so libmain_patched.so
+          fi
+      - name: Build Dobby
+        run: |
+          git clone --depth 1 https://github.com/jmpews/Dobby.git Dobby
+          NDK=${{ steps.ndk.outputs.ndk-path }}
+          cmake -S Dobby -B dobby_build \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-21 \
+            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DDOBBY_GENERATE_SHARED=OFF \
+            -DDOBBY_BUILD_EXAMPLE=OFF
+          cmake --build dobby_build -j4
+      - name: Compile mod
         run: |
           NDK=${{ steps.ndk.outputs.ndk-path }}
           CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi21-clang++
-          $CC -shared -fPIC -O2 -o libmod.so mod.cpp -llog -ldl -landroid
+          DOBBY_A=$(find dobby_build -name 'libdobby.a' | head -n 1)
+          $CC -shared -fPIC -O2 -nostdlib++ -fno-exceptions -fno-rtti -I Dobby/include -o libmod.so mod.cpp "$DOBBY_A" -lm -llog -ldl -landroid
       - uses: actions/upload-artifact@v4
         with:
-          name: libmod
-          path: libmod.so
+          name: mod-files
+          path: |
+            libmod.so
+            libmain_patched.so
