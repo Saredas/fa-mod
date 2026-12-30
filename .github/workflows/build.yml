@@ -22,7 +22,7 @@ jobs:
         run: |
           NDK=${{ steps.ndk.outputs.ndk-path }}
           CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi21-clang++
-          $CC -shared -fPIC -O2 -o libmod.so mod.cpp -lm -llog -ldl -landroid
+          $CC -shared -fPIC -O2 -nostdlib++ -fno-exceptions -fno-rtti -o libmod.so mod.cpp -lm -llog -ldl -landroid
       - uses: actions/upload-artifact@v4
         with:
           name: mod-files
