@@ -259,7 +259,7 @@ __attribute__((constructor)) void mod_init() {
     LOG("mod_init");
     if (!wait_base()) { LOG("no libil2cpp"); return; }
     resolve_il2cpp();
-    DobbyHook((void*)(g_base + 0x12B3600), (void*)my_LateUpdate, (void**)&orig_LateUpdate);
-    DobbyHook((void*)(g_base + 0x126AEE4), (void*)my_FPL_Update, (void**)&orig_FPL_Update);
+    DobbyHook((void*)(g_base + 0x12B3600), (dobby_dummy_func_t)my_LateUpdate, (void**)&orig_LateUpdate);
+DobbyHook((void*)(g_base + 0x126AEE4), (dobby_dummy_func_t)my_FPL_Update, (void**)&orig_FPL_Update);
     LOG("hooks installed");
 }
